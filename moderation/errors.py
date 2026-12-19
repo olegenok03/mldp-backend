@@ -1,5 +1,5 @@
-class ItemAlreadyExistsError(Exception):
-    """Вызывается, если объявление с таким item_id уже существует."""
+class AccountNotFoundError(Exception):
+    """Вызывается, если аккаунта с таким account_id не существует."""
 
 
 class ItemNotFoundError(Exception):

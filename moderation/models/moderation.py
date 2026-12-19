@@ -1,11 +1,22 @@
 from pydantic import BaseModel, Field
 
 
+class AccountModel(BaseModel):
+    id: int
+    first_name: str
+    last_name: str
+    is_verified: bool
+    violations_qty: int = Field(ge=0)
+
+
 class ItemModel(BaseModel):
-    item_id: int
-    seller_id: int
-    is_verified_seller: bool
+    id: int
     name: str
     description: str
     category: int
     images_qty: int = Field(ge=0)
+    seller_id: int
+
+
+class ItemWithSellerModel(ItemModel):
+    is_verified_seller: bool
