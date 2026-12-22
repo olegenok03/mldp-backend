@@ -1,18 +1,24 @@
 import asyncio
+import contextlib
 from collections.abc import Callable, Generator, Mapping
+from pathlib import Path
 from typing import Any
 
+import clients.audit
 import pytest
+from clients.postgres import get_pg_connection
 from dependencies import item_service
 from errors import AccountNotFoundError, ItemNotFoundError
 from fastapi.testclient import TestClient
 from main import app
 from models.moderation import AccountModel, ItemModel
-from repositories.moderation import AccountRepository, ItemRepository
+from repositories.accounts import AccountRepository
+from repositories.items import ItemRepository
+from repositories.moderation_results import ModerationResultRepository
 
 
 @pytest.fixture
-def app_client() -> Generator[TestClient, None, None]:
+def app_client() -> TestClient:
     return TestClient(app)
 
 
@@ -24,6 +30,46 @@ def account_repo() -> AccountRepository:
 @pytest.fixture
 def item_repo() -> ItemRepository:
     return ItemRepository()
+
+
+@pytest.fixture
+def moderation_result_repo() -> ModerationResultRepository:
+    return ModerationResultRepository()
+
+
+@pytest.fixture(autouse=True)
+def isolated_audit_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    log_file = tmp_path / 'predictions.jsonl'
+    monkeypatch.setattr(clients.audit, 'LOGS_DIR', tmp_path, raising=False)
+    monkeypatch.setattr(clients.audit.settings, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(clients.audit, 'AUDIT_LOG_FILE', log_file)
+    return log_file
+
+
+@pytest.fixture
+def cleanup_moderation_data() -> Generator[list[tuple[int, str | None]], None, None]:
+    tracked: list[tuple[int, str | None]] = []
+    yield tracked
+
+    async def _cleanup() -> None:
+        async with get_pg_connection() as connection:
+            for item_id, event_id in tracked:
+                if event_id is not None:
+                    await connection.execute(
+                        'DELETE FROM processed_events WHERE event_id = $1::UUID',
+                        event_id,
+                    )
+                await connection.execute(
+                    'DELETE FROM outbox WHERE key = $1::TEXT',
+                    str(item_id),
+                )
+                await connection.execute(
+                    'DELETE FROM moderation_results WHERE item_id = $1::INTEGER',
+                    item_id,
+                )
+
+    if tracked:
+        asyncio.run(_cleanup())
 
 
 @pytest.fixture(scope='function')
@@ -65,10 +111,8 @@ def make_account(
     yield _create
 
     for account_id in reversed(created_ids):
-        try:
+        with contextlib.suppress(AccountNotFoundError):
             asyncio.run(account_repo.delete(account_id))
-        except AccountNotFoundError:
-            pass
 
 
 @pytest.fixture
@@ -99,10 +143,8 @@ def make_item(
     yield _create
 
     for item_id in reversed(created_ids):
-        try:
+        with contextlib.suppress(ItemNotFoundError):
             asyncio.run(item_repo.delete(item_id))
-        except ItemNotFoundError:
-            pass
 
 
 @pytest.fixture
@@ -112,6 +154,12 @@ def broken_item_service() -> Generator[None, None, None]:
             raise RuntimeError('Database error')
 
         async def simple_predict(self, item_id: int) -> bool:
+            raise RuntimeError('Database error')
+
+        async def async_predict(self, item_id: int) -> Any:
+            raise RuntimeError('Database error')
+
+        async def get_moderation_result(self, task_id: int) -> Any:
             raise RuntimeError('Database error')
 
     app.dependency_overrides[item_service] = lambda: BrokenItemService()

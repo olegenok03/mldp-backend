@@ -1,0 +1,5 @@
+# Запуск мониторинга модерации раз в 5 минут.
+# Добавьте строку через `crontab -e`, заменив путь на свой.
+# Формат: минута час день месяц день_недели команда
+*/5 * * * * cd /ABSOLUTE/PATH/TO/moderation && .venv/bin/python -m jobs.moderation_monitor >> /ABSOLUTE/PATH/TO/moderation/logs/cron.log 2>&1
+0 3 * * * cd /ABSOLUTE/PATH/TO/moderation && .venv/bin/python -m jobs.outbox_cleanup >> /ABSOLUTE/PATH/TO/moderation/logs/cron.log 2>&1

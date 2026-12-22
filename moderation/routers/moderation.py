@@ -1,13 +1,17 @@
+from typing import Annotated
+
+from clients.audit import log_prediction
 from dependencies import ItemServiceDepend
-from errors import ItemNotFoundError
-from fastapi import APIRouter, HTTPException, status
+from errors import ItemNotFoundError, ModerationResultNotFoundError
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, status
+from models.moderation import ModerationStatus
 from pydantic import BaseModel, Field
 
 
 class CreateItemInDto(BaseModel):
-    seller_id: int
+    seller_id: int = Field(gt=0)
     is_verified_seller: bool
-    item_id: int
+    item_id: int = Field(gt=0)
     name: str
     description: str
     category: int
@@ -15,16 +19,82 @@ class CreateItemInDto(BaseModel):
 
 
 class SimplePredictInDto(BaseModel):
-    item_id: int
+    item_id: int = Field(gt=0)
+
+
+class AsyncPredictOutDto(BaseModel):
+    task_id: int = Field(gt=0)
+    status: ModerationStatus
+
+
+class ModerationResultOutDto(BaseModel):
+    task_id: int = Field(gt=0)
+    status: ModerationStatus
+    is_violation: bool | None
+    error_message: str | None
 
 
 router = APIRouter()
 
 
 @router.post('/predict', response_model=bool, status_code=status.HTTP_200_OK)
-async def predict(data: CreateItemInDto, item_service: ItemServiceDepend) -> bool:
+async def predict(
+    data: CreateItemInDto,
+    item_service: ItemServiceDepend,
+    background_tasks: BackgroundTasks,
+) -> bool:
     try:
-        return await item_service.predict(**data.model_dump())
+        result = await item_service.predict(**data.model_dump())
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail='Внутренняя ошибка сервера',
+        ) from e
+
+    background_tasks.add_task(log_prediction, data.item_id, result, '/predict')
+    return result
+
+
+@router.post('/simple_predict', response_model=bool, status_code=status.HTTP_200_OK)
+async def simple_predict(
+    data: SimplePredictInDto,
+    item_service: ItemServiceDepend,
+    background_tasks: BackgroundTasks,
+) -> bool:
+    try:
+        result = await item_service.simple_predict(data.item_id)
+    except ItemNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Объявления с id={data.item_id} не существует',
+        ) from None
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail='Внутренняя ошибка сервера',
+        ) from e
+
+    background_tasks.add_task(log_prediction, data.item_id, result, '/simple_predict')
+    return result
+
+
+@router.post(
+    '/async_predict', response_model=AsyncPredictOutDto, status_code=status.HTTP_200_OK
+)
+async def async_predict(
+    data: SimplePredictInDto, item_service: ItemServiceDepend
+) -> AsyncPredictOutDto:
+    try:
+        moderation_result = await item_service.async_predict(data.item_id)
+        return AsyncPredictOutDto(
+            task_id=moderation_result.id,
+            status=moderation_result.status,
+        )
+    except ItemNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Объявления с id={data.item_id} не существует',
+        ) from None
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -32,16 +102,27 @@ async def predict(data: CreateItemInDto, item_service: ItemServiceDepend) -> boo
         ) from e
 
 
-@router.post('/simple_predict', response_model=bool, status_code=status.HTTP_200_OK)
-async def simple_predict(
-    data: SimplePredictInDto, item_service: ItemServiceDepend
-) -> bool:
+@router.get(
+    '/moderation_result/{task_id}',
+    response_model=ModerationResultOutDto,
+    status_code=status.HTTP_200_OK,
+)
+async def get_moderation_result(
+    task_id: Annotated[int, Path(gt=0)],
+    item_service: ItemServiceDepend,
+) -> ModerationResultOutDto:
     try:
-        return await item_service.simple_predict(data.item_id)
-    except ItemNotFoundError:
+        moderation_result = await item_service.get_moderation_result(task_id)
+        return ModerationResultOutDto(
+            task_id=moderation_result.id,
+            status=moderation_result.status,
+            is_violation=moderation_result.is_violation,
+            error_message=moderation_result.error_message,
+        )
+    except ModerationResultNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f'Объявления с id={data.item_id} не существует',
+            detail=f'Заявки на модерацию с id={task_id} не существует',
         ) from None
     except Exception as e:
         raise HTTPException(
