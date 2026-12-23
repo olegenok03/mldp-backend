@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from asyncpg import Connection
 from clients.postgres import get_pg_connection
 from errors import ItemNotFoundError
 from models.moderation import ItemModel, ItemWithSellerModel
@@ -52,6 +53,7 @@ class ItemStorage:
                 i.category,
                 i.images_qty,
                 i.seller_id,
+                i.is_closed,
                 a.is_verified AS is_verified_seller
             FROM item i
             JOIN account a ON a.id = i.seller_id
@@ -73,6 +75,18 @@ class ItemStorage:
             rows = await connection.fetch(query)
 
             return [dict(row) for row in rows]
+
+    async def close(self, connection: Connection, item_id: int) -> Mapping[str, Any]:
+        query = """
+            UPDATE item
+            SET is_closed = TRUE
+            WHERE id = $1::INTEGER
+            RETURNING *
+        """
+        row = await connection.fetchrow(query, item_id)
+        if row is None:
+            raise ItemNotFoundError
+        return dict(row)
 
     async def delete(self, item_id: int) -> Mapping[str, Any]:
         query = """
@@ -142,6 +156,10 @@ class ItemRepository:
         return [
             ItemModel(**raw_item) for raw_item in await self.item_storage.get_many()
         ]
+
+    async def close(self, connection: Connection, item_id: int) -> ItemModel:
+        raw_item = await self.item_storage.close(connection, item_id)
+        return ItemModel(**raw_item)
 
     async def delete(self, item_id: int) -> ItemModel:
         raw_item = await self.item_storage.delete(item_id)

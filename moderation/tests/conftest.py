@@ -1,3 +1,8 @@
+import os
+
+os.environ.setdefault('MODEL_DELAY_MIN_S', '0')
+os.environ.setdefault('MODEL_DELAY_MAX_S', '0')
+
 import asyncio
 import contextlib
 from collections.abc import Callable, Generator, Mapping
@@ -18,8 +23,9 @@ from repositories.moderation_results import ModerationResultRepository
 
 
 @pytest.fixture
-def app_client() -> TestClient:
-    return TestClient(app)
+def app_client() -> Generator[TestClient, None, None]:
+    with TestClient(app) as client:
+        yield client
 
 
 @pytest.fixture
@@ -33,7 +39,7 @@ def item_repo() -> ItemRepository:
 
 
 @pytest.fixture
-def moderation_result_repo() -> ModerationResultRepository:
+def moderation_result_repo(app_client: TestClient) -> ModerationResultRepository:
     return ModerationResultRepository()
 
 
@@ -160,6 +166,9 @@ def broken_item_service() -> Generator[None, None, None]:
             raise RuntimeError('Database error')
 
         async def get_moderation_result(self, task_id: int) -> Any:
+            raise RuntimeError('Database error')
+
+        async def close_item(self, item_id: int) -> Any:
             raise RuntimeError('Database error')
 
     app.dependency_overrides[item_service] = lambda: BrokenItemService()

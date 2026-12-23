@@ -11,6 +11,7 @@ import settings
 from aiokafka import AIOKafkaProducer, ConsumerRecord
 from clients.kafka import get_kafka_consumer, get_kafka_producer
 from clients.postgres import get_pg_connection
+from clients.redis import redis_lifespan
 from errors import (
     ItemNotFoundError,
     ModerationResultNotFoundError,
@@ -26,8 +27,6 @@ BACKOFF_MAX_DELAY_S = 10.0
 BACKOFF_JITTER_S = 0.5
 
 logger = logging.getLogger('moderation_worker')
-moderation_result_repo = ModerationResultRepository()
-item_service = ItemService(moderation_result_repo=moderation_result_repo)
 
 
 def parse_event(raw: bytes) -> dict[str, Any]:
@@ -37,6 +36,8 @@ def parse_event(raw: bytes) -> dict[str, Any]:
 async def handle_event(
     connection: asyncpg.Connection,
     event: dict[str, Any],
+    item_service: ItemService,
+    moderation_result_repo: ModerationResultRepository,
 ) -> bool:
     event_id = event['event_id']
     task_id = int(event['task_id'])
@@ -80,10 +81,14 @@ def backoff_delay(
 async def handle_with_retry(
     connection: asyncpg.Connection,
     event: dict[str, Any],
+    item_service: ItemService,
+    moderation_result_repo: ModerationResultRepository,
 ) -> bool:
     for attempt in range(MAX_ATTEMPTS - 1):
         try:
-            return await handle_event(connection, event)
+            return await handle_event(
+                connection, event, item_service, moderation_result_repo
+            )
         except TemporaryModerationError as error:
             delay = backoff_delay(attempt)
             logger.warning(
@@ -94,7 +99,7 @@ async def handle_with_retry(
                 delay,
             )
             await asyncio.sleep(delay)
-    return await handle_event(connection, event)
+    return await handle_event(connection, event, item_service, moderation_result_repo)
 
 
 async def send_to_dlq(
@@ -126,6 +131,7 @@ async def send_to_dlq(
 
 async def _fail_task_safely(
     connection: asyncpg.Connection,
+    moderation_result_repo: ModerationResultRepository,
     task_id: int,
     error: Exception,
 ) -> None:
@@ -141,6 +147,8 @@ async def process_message(
     connection: asyncpg.Connection,
     dlq_producer: AIOKafkaProducer,
     msg: ConsumerRecord,
+    item_service: ItemService,
+    moderation_result_repo: ModerationResultRepository,
 ) -> None:
     key = msg.key.decode('utf-8') if msg.key else None
     logger.info(
@@ -156,7 +164,9 @@ async def process_message(
             raise PermanentModerationError('Empty message value')
         event = parse_event(msg.value)
         task_id = int(event['task_id'])
-        processed = await handle_with_retry(connection, event)
+        processed = await handle_with_retry(
+            connection, event, item_service, moderation_result_repo
+        )
         logger.info('Обработано: %s (новое=%s)', event['event_id'], processed)
     except (PermanentModerationError, KeyError, ValueError) as error:
         logger.error('Постоянная ошибка обработки сообщения: %s', error)
@@ -172,7 +182,7 @@ async def process_message(
         error, attempts = failure
         await send_to_dlq(dlq_producer, msg, error, attempts=attempts)
         if task_id is not None:
-            await _fail_task_safely(connection, task_id, error)
+            await _fail_task_safely(connection, moderation_result_repo, task_id, error)
 
 
 async def main() -> int:
@@ -188,11 +198,14 @@ async def main() -> int:
 
     async with (
         get_pg_connection() as connection,
+        redis_lifespan(),
         get_kafka_producer() as dlq_producer,
         get_kafka_consumer(
             settings.MODERATION_TOPIC, settings.CONSUMER_GROUP
         ) as consumer,
     ):
+        moderation_result_repo = ModerationResultRepository()
+        item_service = ItemService(moderation_result_repo=moderation_result_repo)
         logger.info(
             'Читаем %s в группе %s',
             settings.MODERATION_TOPIC,
@@ -202,7 +215,13 @@ async def main() -> int:
             records_by_tp = await consumer.getmany(timeout_ms=500, max_records=1)
             for records in records_by_tp.values():
                 for msg in records:
-                    await process_message(connection, dlq_producer, msg)
+                    await process_message(
+                        connection,
+                        dlq_producer,
+                        msg,
+                        item_service,
+                        moderation_result_repo,
+                    )
                     await consumer.commit()
                     if stop_event.is_set():
                         break

@@ -10,6 +10,8 @@ from models.moderation import AccountModel, ItemModel
 from repositories.accounts import AccountRepository
 from repositories.items import ItemRepository
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.mark.parametrize(
     ('is_verified_seller', 'images_qty'),

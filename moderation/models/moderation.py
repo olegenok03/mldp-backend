@@ -24,6 +24,7 @@ class ItemModel(BaseModel):
     category: int
     images_qty: int = Field(ge=0)
     seller_id: int = Field(gt=0)
+    is_closed: bool = False
 
 
 class ItemWithSellerModel(ItemModel):
