@@ -16,3 +16,15 @@ class TemporaryModerationError(Exception):
 
 class PermanentModerationError(Exception):
     """Постоянная ошибка модерации (удалённое объявление, невалидное сообщение): повторы не помогут."""
+
+
+class ModelError(Exception):
+    """Ошибка вызова ML-модели (используется в том числе для fault injection)."""
+
+
+class ModelOverloadedError(Exception):
+    """Модель перегружена: превышен лимит одновременных вызовов (bulkhead)."""
+
+
+class DatabaseUnavailableError(Exception):
+    """Пул PostgreSQL исчерпан или база данных недоступна."""

@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import asyncpg
+from observability.logging import get_trace_id
 
 
 @dataclass(frozen=True)
@@ -22,11 +23,13 @@ class OutboxPostgresStorage:
         key: str,
         payload: Mapping[str, Any],
         event_id: UUID | None = None,
+        trace_id: str | None = None,
     ) -> UUID:
         event_id = event_id or uuid4()
+        effective_trace_id = trace_id if trace_id is not None else get_trace_id()
         query = """
-            INSERT INTO outbox (event_id, topic, key, payload)
-            VALUES ($1::UUID, $2::TEXT, $3::TEXT, $4::JSONB)
+            INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+            VALUES ($1::UUID, $2::TEXT, $3::TEXT, $4::JSONB, $5::TEXT)
         """
         body = {'event_id': str(event_id), **payload}
         await connection.execute(
@@ -35,6 +38,7 @@ class OutboxPostgresStorage:
             topic,
             key,
             json.dumps(body, ensure_ascii=False, default=str),
+            effective_trace_id,
         )
         return event_id
 
@@ -46,7 +50,7 @@ class OutboxPostgresStorage:
         # SKIP LOCKED: несколько relay-процессов не возьмут одни и те же строки.
         # Вызывать внутри транзакции, иначе блокировка сразу снимется.
         query = """
-            SELECT id, event_id, topic, key, payload
+            SELECT id, event_id, topic, key, payload, trace_id
             FROM outbox
             WHERE published_at IS NULL
             ORDER BY id

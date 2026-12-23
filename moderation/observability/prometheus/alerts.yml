@@ -1,0 +1,25 @@
+groups:
+  - name: moderation_slo
+    rules:
+      - alert: SimplePredictErrorBudgetBurn
+        # SLO доступности /simple_predict: 99.5% -> допустимая доля ошибок 0.005.
+        # Burn rate 14.4 -> порог доли 5xx = 14.4 * 0.005 = 0.072 (7.2%).
+        expr: |
+          (
+            sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[1h]))
+            /
+            clamp_min(sum(rate(http_requests_total{path="/simple_predict"}[1h])), 1e-9)
+          ) > (14.4 * 0.005)
+          and
+          (
+            sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total{path="/simple_predict"}[5m])), 1e-9)
+          ) > (14.4 * 0.005)
+        for: 1m
+        labels:
+          severity: critical
+          endpoint: /simple_predict
+        annotations:
+          summary: "Быстрое сгорание error budget для /simple_predict"
+          description: "Доля 5xx превышает 14.4x допустимого бюджета одновременно на окнах 1h и 5m."
