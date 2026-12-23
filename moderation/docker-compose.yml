@@ -14,6 +14,7 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
+  
   redpanda:
     image: redpandadata/redpanda:v24.2.7
     command:
@@ -52,6 +53,24 @@ services:
       KAFKA_BROKERS: redpanda:29092
     ports:
       - "8080:8080"
+  redis:
+    image: redis:latest
+    restart: always
+    command: ["redis-server", "--dir", "/data", "--save", "", "--databases", "1"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    environment:
+      REDIS_PORT: "6379"
+      REDIS_DATABASES: "1"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
 volumes:
   pg_data:
   redpanda_data:
+  redis_data:

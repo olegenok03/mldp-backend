@@ -34,6 +34,11 @@ class ModerationResultOutDto(BaseModel):
     error_message: str | None
 
 
+class CloseItemOutDto(BaseModel):
+    item_id: int = Field(gt=0)
+    is_closed: bool
+
+
 router = APIRouter()
 
 
@@ -123,6 +128,30 @@ async def get_moderation_result(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f'Заявки на модерацию с id={task_id} не существует',
+        ) from None
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail='Внутренняя ошибка сервера',
+        ) from e
+
+
+@router.post(
+    '/close',
+    response_model=CloseItemOutDto,
+    status_code=status.HTTP_200_OK,
+)
+async def close_item(
+    data: SimplePredictInDto,
+    item_service: ItemServiceDepend,
+) -> CloseItemOutDto:
+    try:
+        item = await item_service.close_item(data.item_id)
+        return CloseItemOutDto(item_id=item.id, is_closed=item.is_closed)
+    except ItemNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Объявления с id={data.item_id} не существует',
         ) from None
     except Exception as e:
         raise HTTPException(

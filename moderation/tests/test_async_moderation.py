@@ -13,14 +13,19 @@ import pytest
 import settings
 from aiokafka import ConsumerRecord
 from clients.postgres import get_pg_connection
+from clients.redis import get_redis_client, redis_lifespan
 from errors import PermanentModerationError, TemporaryModerationError
 from fastapi.testclient import TestClient
 from models.moderation import AccountModel, ItemModel, ModerationStatus
+from repositories.items import ItemRepository
 from repositories.moderation_results import (
     ModerationResultRepository,
     ModerationResultStorage,
 )
 from repositories.outbox import OutboxPostgresStorage
+from services.moderation import ItemService
+
+pytestmark = pytest.mark.integration
 
 
 def _make_record(
@@ -115,7 +120,10 @@ def test_get_moderation_result_all_statuses_and_404(
     item = make_item(seller_id=account.id)
     cleanup_moderation_data.append((item.id, None))
 
-    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
+    portal = app_client.portal
+    assert portal is not None
+
+    task = portal.call(moderation_result_repo.create_with_outbox, item.id)
 
     resp_pending = app_client.get(f'/moderation_result/{task.id}')
     assert resp_pending.status_code == HTTPStatus.OK
@@ -130,7 +138,7 @@ def test_get_moderation_result_all_statuses_and_404(
         async with get_pg_connection() as connection:
             await moderation_result_repo.mark_completed(connection, task.id, True)
 
-    asyncio.run(_set_completed())
+    portal.call(_set_completed)
     resp_completed = app_client.get(f'/moderation_result/{task.id}')
     assert resp_completed.status_code == HTTPStatus.OK
     assert resp_completed.json() == {
@@ -144,7 +152,7 @@ def test_get_moderation_result_all_statuses_and_404(
         async with get_pg_connection() as connection:
             await moderation_result_repo.mark_failed(connection, task.id, 'boom')
 
-    asyncio.run(_set_failed())
+    portal.call(_set_failed)
     resp_failed = app_client.get(f'/moderation_result/{task.id}')
     assert resp_failed.status_code == HTTPStatus.OK
     assert resp_failed.json() == {
@@ -215,41 +223,42 @@ def test_outbox_relay_publishes_only_unpublished(
 def test_worker_idempotent_double_processing(
     make_account: Callable[..., AccountModel],
     make_item: Callable[..., ItemModel],
-    moderation_result_repo: ModerationResultRepository,
     cleanup_moderation_data: list[tuple[int, str | None]],
-    monkeypatch: pytest.MonkeyPatch,
 ):
     account = make_account(is_verified=True)
     item = make_item(seller_id=account.id, images_qty=0)
     event_id = str(uuid4())
     cleanup_moderation_data.append((item.id, event_id))
 
-    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
-    event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
-
     predict_mock = AsyncMock(return_value=True)
-    monkeypatch.setattr(worker, 'item_service', AsyncMock(simple_predict=predict_mock))
+    fake_service: ItemService = AsyncMock(simple_predict=predict_mock)
 
-    async def _run() -> tuple[bool, bool]:
-        async with get_pg_connection() as connection:
-            first = await worker.handle_event(connection, event)
-            second = await worker.handle_event(connection, event)
-            return first, second
+    async def _run() -> None:
+        async with redis_lifespan():
+            repo = ModerationResultRepository()
+            task = await repo.create_with_outbox(item.id)
+            event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
 
-    first, second = asyncio.run(_run())
-    assert first is True
-    assert second is False
-    assert predict_mock.await_count == 1
+            async with get_pg_connection() as connection:
+                first = await worker.handle_event(connection, event, fake_service, repo)
+                second = await worker.handle_event(
+                    connection, event, fake_service, repo
+                )
 
-    updated = asyncio.run(moderation_result_repo.get(task.id))
-    assert updated.status == ModerationStatus.COMPLETED
-    assert updated.is_violation is True
+            assert first is True
+            assert second is False
+            assert predict_mock.await_count == 1
+
+            updated = await repo.get(task.id)
+            assert updated.status == ModerationStatus.COMPLETED
+            assert updated.is_violation is True
+
+    asyncio.run(_run())
 
 
 def test_worker_retries_temporary_error_then_succeeds(
     make_account: Callable[..., AccountModel],
     make_item: Callable[..., ItemModel],
-    moderation_result_repo: ModerationResultRepository,
     cleanup_moderation_data: list[tuple[int, str | None]],
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -258,31 +267,36 @@ def test_worker_retries_temporary_error_then_succeeds(
     event_id = str(uuid4())
     cleanup_moderation_data.append((item.id, event_id))
 
-    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
-    event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
-
     predict_mock = AsyncMock(side_effect=[TimeoutError('t1'), TimeoutError('t2'), True])
+    fake_service: ItemService = AsyncMock(simple_predict=predict_mock)
     sleep_mock = AsyncMock()
-    monkeypatch.setattr(worker, 'item_service', AsyncMock(simple_predict=predict_mock))
     monkeypatch.setattr(worker.asyncio, 'sleep', sleep_mock)
 
-    async def _run() -> bool:
-        async with get_pg_connection() as connection:
-            return await worker.handle_with_retry(connection, event)
+    async def _run() -> None:
+        async with redis_lifespan():
+            repo = ModerationResultRepository()
+            task = await repo.create_with_outbox(item.id)
+            event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
 
-    assert asyncio.run(_run()) is True
-    assert predict_mock.await_count == 3
-    assert sleep_mock.await_count == 2
+            async with get_pg_connection() as connection:
+                result = await worker.handle_with_retry(
+                    connection, event, fake_service, repo
+                )
 
-    updated = asyncio.run(moderation_result_repo.get(task.id))
-    assert updated.status == ModerationStatus.COMPLETED
-    assert updated.is_violation is True
+            assert result is True
+            assert predict_mock.await_count == 3
+            assert sleep_mock.await_count == 2
+
+            updated = await repo.get(task.id)
+            assert updated.status == ModerationStatus.COMPLETED
+            assert updated.is_violation is True
+
+    asyncio.run(_run())
 
 
 def test_worker_permanent_error_goes_to_dlq_without_retry(
     make_account: Callable[..., AccountModel],
     make_item: Callable[..., ItemModel],
-    moderation_result_repo: ModerationResultRepository,
     cleanup_moderation_data: list[tuple[int, str | None]],
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -291,39 +305,44 @@ def test_worker_permanent_error_goes_to_dlq_without_retry(
     event_id = str(uuid4())
     cleanup_moderation_data.append((item.id, event_id))
 
-    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
-    event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
-    msg = _make_record(event, key=str(item.id))
-
     handle_event_mock = AsyncMock(side_effect=PermanentModerationError('item deleted'))
     sleep_mock = AsyncMock()
     dlq_producer = AsyncMock()
+    fake_service: ItemService = AsyncMock()
     monkeypatch.setattr(worker, 'handle_event', handle_event_mock)
     monkeypatch.setattr(worker.asyncio, 'sleep', sleep_mock)
 
     async def _run() -> None:
-        async with get_pg_connection() as connection:
-            await worker.process_message(connection, dlq_producer, msg)
+        async with redis_lifespan():
+            repo = ModerationResultRepository()
+            task = await repo.create_with_outbox(item.id)
+            event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
+            msg = _make_record(event, key=str(item.id))
+
+            async with get_pg_connection() as connection:
+                await worker.process_message(
+                    connection, dlq_producer, msg, fake_service, repo
+                )
+
+            assert handle_event_mock.await_count == 1
+            sleep_mock.assert_not_awaited()
+            dlq_producer.send_and_wait.assert_awaited_once()
+            args, kwargs = dlq_producer.send_and_wait.await_args
+            assert args[0] == settings.MODERATION_DLQ_TOPIC
+            assert kwargs['key'] == str(item.id)
+            assert kwargs['value']['error_type'] == 'PermanentModerationError'
+            assert kwargs['value']['attempts'] == 1
+
+            updated = await repo.get(task.id)
+            assert updated.status == ModerationStatus.FAILED
+            assert updated.error_message is not None
 
     asyncio.run(_run())
-    assert handle_event_mock.await_count == 1
-    sleep_mock.assert_not_awaited()
-    dlq_producer.send_and_wait.assert_awaited_once()
-    args, kwargs = dlq_producer.send_and_wait.await_args
-    assert args[0] == settings.MODERATION_DLQ_TOPIC
-    assert kwargs['key'] == str(item.id)
-    assert kwargs['value']['error_type'] == 'PermanentModerationError'
-    assert kwargs['value']['attempts'] == 1
-
-    updated = asyncio.run(moderation_result_repo.get(task.id))
-    assert updated.status == ModerationStatus.FAILED
-    assert updated.error_message is not None
 
 
 def test_worker_exhausted_retries_go_to_dlq(
     make_account: Callable[..., AccountModel],
     make_item: Callable[..., ItemModel],
-    moderation_result_repo: ModerationResultRepository,
     cleanup_moderation_data: list[tuple[int, str | None]],
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -332,30 +351,36 @@ def test_worker_exhausted_retries_go_to_dlq(
     event_id = str(uuid4())
     cleanup_moderation_data.append((item.id, event_id))
 
-    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
-    event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
-    msg = _make_record(event, key=str(item.id))
-
     handle_event_mock = AsyncMock(side_effect=TemporaryModerationError('db down'))
     sleep_mock = AsyncMock()
     dlq_producer = AsyncMock()
+    fake_service: ItemService = AsyncMock()
     monkeypatch.setattr(worker, 'handle_event', handle_event_mock)
     monkeypatch.setattr(worker.asyncio, 'sleep', sleep_mock)
 
     async def _run() -> None:
-        async with get_pg_connection() as connection:
-            await worker.process_message(connection, dlq_producer, msg)
+        async with redis_lifespan():
+            repo = ModerationResultRepository()
+            task = await repo.create_with_outbox(item.id)
+            event = {'event_id': event_id, 'task_id': task.id, 'item_id': item.id}
+            msg = _make_record(event, key=str(item.id))
+
+            async with get_pg_connection() as connection:
+                await worker.process_message(
+                    connection, dlq_producer, msg, fake_service, repo
+                )
+
+            assert handle_event_mock.await_count == worker.MAX_ATTEMPTS
+            assert sleep_mock.await_count == worker.MAX_ATTEMPTS - 1
+            dlq_producer.send_and_wait.assert_awaited_once()
+            _, kwargs = dlq_producer.send_and_wait.await_args
+            assert kwargs['value']['attempts'] == worker.MAX_ATTEMPTS
+            assert kwargs['value']['error_type'] == 'TemporaryModerationError'
+
+            updated = await repo.get(task.id)
+            assert updated.status == ModerationStatus.FAILED
 
     asyncio.run(_run())
-    assert handle_event_mock.await_count == worker.MAX_ATTEMPTS
-    assert sleep_mock.await_count == worker.MAX_ATTEMPTS - 1
-    dlq_producer.send_and_wait.assert_awaited_once()
-    _, kwargs = dlq_producer.send_and_wait.await_args
-    assert kwargs['value']['attempts'] == worker.MAX_ATTEMPTS
-    assert kwargs['value']['error_type'] == 'TemporaryModerationError'
-
-    updated = asyncio.run(moderation_result_repo.get(task.id))
-    assert updated.status == ModerationStatus.FAILED
 
 
 @pytest.mark.parametrize(
@@ -395,3 +420,56 @@ def test_background_audit_log_written_after_simple_predict(
     assert record['result'] is True
     assert record['endpoint'] == '/simple_predict'
     assert 'timestamp' in record
+
+
+def test_close_item_marks_closed_deletes_results_and_invalidates_cache(
+    app_client: TestClient,
+    make_account: Callable[..., AccountModel],
+    make_item: Callable[..., ItemModel],
+    item_repo: ItemRepository,
+    moderation_result_repo: ModerationResultRepository,
+    cleanup_moderation_data: list[tuple[int, str | None]],
+):
+    account = make_account(is_verified=True)
+    item = make_item(seller_id=account.id)
+    cleanup_moderation_data.append((item.id, None))
+
+    task = asyncio.run(moderation_result_repo.create_with_outbox(item.id))
+    assert app_client.get(f'/moderation_result/{task.id}').status_code == HTTPStatus.OK
+
+    redis = get_redis_client()
+    portal = app_client.portal
+    assert portal is not None
+    key = f'moderation_result.{task.id}'
+    assert portal.call(redis.exists, key) == 1
+
+    response = app_client.post('/close', json={'item_id': item.id})
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {'item_id': item.id, 'is_closed': True}
+
+    closed_item = asyncio.run(item_repo.get(item.id))
+    assert closed_item.is_closed is True
+    assert (
+        app_client.get(f'/moderation_result/{task.id}').status_code
+        == HTTPStatus.NOT_FOUND
+    )
+    assert portal.call(redis.exists, key) == 0
+
+
+def test_close_item_not_found(app_client: TestClient):
+    response = app_client.post('/close', json={'item_id': 999_999_999})
+    assert response.status_code == HTTPStatus.NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {},
+        {'item_id': 0},
+        {'item_id': -1},
+        {'item_id': 'bad'},
+    ],
+)
+def test_close_item_validation(app_client: TestClient, payload: dict[str, Any]):
+    response = app_client.post('/close', json=payload)
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY

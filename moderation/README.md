@@ -1,5 +1,5 @@
-# ДЗ-4
-Сервис модерации объявлений с PostgreSQL, Outbox, Kafka (Redpanda), ретраями, DLQ и cron-мониторингом
+# ДЗ-5
+Сервис модерации объявлений с PostgreSQL, Redis-кэшем, Outbox, Kafka (Redpanda), ретраями, DLQ и cron-мониторингом
 
 Локальное окружение (Python 3.12):
 
@@ -9,7 +9,7 @@ python3.12 -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Поднятие окружения (PostgreSQL + Redpanda + Redpanda Console):
+Поднятие окружения (PostgreSQL + Redis + Redpanda + Redpanda Console):
 
 ```sh
 docker compose up -d --wait
@@ -44,9 +44,17 @@ python -m jobs.moderation_monitor
 Запуск тестов:
 
 ```sh
+# Все тесты (при запущенных PostgreSQL и Redis и применённых миграциях)
 python -m pytest
+
+# Только интеграционные тесты
+pytest -m integration
+
+# Только юнит-тесты (без контейнеров)
+pytest -m "not integration"
 ```
 
+# ДЗ-4
 ## Ответ на вопрос из пункта 8 (BackgroundTasks)
 
 Если сервис перезапустится сразу после отправки HTTP-ответа (до завершения `BackgroundTasks`), аудит-запись потеряется безвозвратно, так как фоновые задачи FastAPI хранятся только в оперативной памяти процесса API. Для задач модерации `BackgroundTasks` не подходит: они не должны теряться при рестарте или сбое брокера, поэтому используется связка **Transactional Outbox + Kafka** с гарантией доставки `at-least-once`.
