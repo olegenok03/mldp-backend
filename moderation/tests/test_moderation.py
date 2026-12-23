@@ -7,7 +7,8 @@ import pytest
 from errors import AccountNotFoundError, ItemNotFoundError
 from fastapi.testclient import TestClient
 from models.moderation import AccountModel, ItemModel
-from repositories.moderation import AccountRepository, ItemRepository
+from repositories.accounts import AccountRepository
+from repositories.items import ItemRepository
 
 
 @pytest.mark.parametrize(

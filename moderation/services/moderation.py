@@ -1,11 +1,16 @@
 from dataclasses import dataclass, field
 
-from repositories.moderation import ItemRepository
+from models.moderation import ModerationResultModel
+from repositories.items import ItemRepository
+from repositories.moderation_results import ModerationResultRepository
 
 
 @dataclass(frozen=True)
 class ItemService:
     item_repo: ItemRepository = field(default_factory=ItemRepository)
+    moderation_result_repo: ModerationResultRepository = field(
+        default_factory=ModerationResultRepository
+    )
 
     async def predict(
         self,
@@ -32,3 +37,11 @@ class ItemService:
             category=item_with_seller.category,
             images_qty=item_with_seller.images_qty,
         )
+
+    async def async_predict(self, item_id: int) -> ModerationResultModel:
+
+        return await self.moderation_result_repo.create_with_outbox(item_id)
+
+    async def get_moderation_result(self, task_id: int) -> ModerationResultModel:
+
+        return await self.moderation_result_repo.get(task_id)
