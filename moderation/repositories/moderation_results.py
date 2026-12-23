@@ -1,6 +1,6 @@
 import json
+import logging
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from random import randint
@@ -12,9 +12,12 @@ from clients.postgres import get_pg_connection
 from clients.redis import get_redis_client
 from errors import ItemNotFoundError, ModerationResultNotFoundError
 from models.moderation import ModerationResultModel
+from observability.metrics import CACHE_REQUESTS_TOTAL
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from repositories.outbox import OutboxPostgresStorage
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -193,14 +196,20 @@ class ModerationResultRepository:
         try:
             raw_moderation_result = await self.redis_storage.select(task_id)
             if raw_moderation_result is not None:
+                CACHE_REQUESTS_TOTAL.labels(result='hit').inc()
                 return ModerationResultModel(**raw_moderation_result)
-        except RedisError:
-            pass
+            CACHE_REQUESTS_TOTAL.labels(result='miss').inc()
+        except RedisError as error:
+            logger.warning('Ошибка чтения кэша Redis для task_id=%s: %s', task_id, error)
+            CACHE_REQUESTS_TOTAL.labels(result='error').inc()
 
         raw_moderation_result = await self.moderation_result_storage.get(task_id)
 
-        with suppress(RedisError):
+        try:
             await self.redis_storage.insert(task_id, raw_moderation_result)
+        except RedisError as error:
+            logger.warning('Ошибка записи кэша Redis для task_id=%s: %s', task_id, error)
+            CACHE_REQUESTS_TOTAL.labels(result='error').inc()
 
         return ModerationResultModel(**raw_moderation_result)
 
@@ -219,13 +228,23 @@ class ModerationResultRepository:
 
     async def invalidate_cache(self, task_ids: Sequence[int]) -> None:
         for task_id in task_ids:
-            with suppress(RedisError):
+            try:
                 await self.redis_storage.delete(task_id)
+            except RedisError as error:
+                logger.warning(
+                    'Ошибка инвалидации кэша Redis для task_id=%s: %s', task_id, error
+                )
+                CACHE_REQUESTS_TOTAL.labels(result='error').inc()
 
     async def delete(self, task_id: int) -> ModerationResultModel:
         raw_moderation_result = await self.moderation_result_storage.delete(task_id)
-        with suppress(RedisError):
+        try:
             await self.redis_storage.delete(task_id)
+        except RedisError as error:
+            logger.warning(
+                'Ошибка инвалидации кэша Redis для task_id=%s: %s', task_id, error
+            )
+            CACHE_REQUESTS_TOTAL.labels(result='error').inc()
         return ModerationResultModel(**raw_moderation_result)
 
     async def mark_completed(
@@ -234,8 +253,13 @@ class ModerationResultRepository:
         raw_moderation_result = await self.moderation_result_storage.mark_completed(
             connection, task_id, is_violation
         )
-        with suppress(RedisError):
+        try:
             await self.redis_storage.delete(task_id)
+        except RedisError as error:
+            logger.warning(
+                'Ошибка инвалидации кэша Redis для task_id=%s: %s', task_id, error
+            )
+            CACHE_REQUESTS_TOTAL.labels(result='error').inc()
         return ModerationResultModel(**raw_moderation_result)
 
     async def mark_failed(
@@ -244,6 +268,11 @@ class ModerationResultRepository:
         raw_moderation_result = await self.moderation_result_storage.mark_failed(
             connection, task_id, error_message
         )
-        with suppress(RedisError):
+        try:
             await self.redis_storage.delete(task_id)
+        except RedisError as error:
+            logger.warning(
+                'Ошибка инвалидации кэша Redis для task_id=%s: %s', task_id, error
+            )
+            CACHE_REQUESTS_TOTAL.labels(result='error').inc()
         return ModerationResultModel(**raw_moderation_result)

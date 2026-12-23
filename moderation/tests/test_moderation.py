@@ -131,6 +131,7 @@ def test_predict_internal_server_error_500(
 
 
 def test_create_account_and_item_in_db(
+    app_client: TestClient,
     account_repo: AccountRepository,
     item_repo: ItemRepository,
     make_account: Callable[..., AccountModel],
@@ -155,7 +156,8 @@ def test_create_account_and_item_in_db(
     fetched_item = asyncio.run(item_repo.get(item.id))
     assert fetched_item == item
 
-    item_with_seller = asyncio.run(item_repo.get_with_seller(item.id))
+    assert app_client.portal is not None
+    item_with_seller = app_client.portal.call(item_repo.get_with_seller, item.id)
     assert item_with_seller.id == item.id
     assert item_with_seller.seller_id == account.id
     assert item_with_seller.is_verified_seller is True

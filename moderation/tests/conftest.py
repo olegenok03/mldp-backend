@@ -34,7 +34,7 @@ def account_repo() -> AccountRepository:
 
 
 @pytest.fixture
-def item_repo() -> ItemRepository:
+def item_repo(app_client: TestClient) -> ItemRepository:
     return ItemRepository()
 
 
@@ -123,6 +123,7 @@ def make_account(
 
 @pytest.fixture
 def make_item(
+    app_client: TestClient,
     item_repo: ItemRepository,
 ) -> Generator[Callable[..., ItemModel], None, None]:
     created_ids: list[int] = []
@@ -148,9 +149,10 @@ def make_item(
 
     yield _create
 
+    assert app_client.portal is not None
     for item_id in reversed(created_ids):
         with contextlib.suppress(ItemNotFoundError):
-            asyncio.run(item_repo.delete(item_id))
+            app_client.portal.call(item_repo.delete, item_id)
 
 
 @pytest.fixture

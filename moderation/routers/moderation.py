@@ -1,11 +1,19 @@
+import logging
 from typing import Annotated
 
 from clients.audit import log_prediction
 from dependencies import ItemServiceDepend
-from errors import ItemNotFoundError, ModerationResultNotFoundError
+from errors import (
+    DatabaseUnavailableError,
+    ItemNotFoundError,
+    ModelOverloadedError,
+    ModerationResultNotFoundError,
+)
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, status
 from models.moderation import ModerationStatus
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class CreateItemInDto(BaseModel):
@@ -50,6 +58,22 @@ async def predict(
 ) -> bool:
     try:
         result = await item_service.predict(**data.model_dump())
+    except ModelOverloadedError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Модель перегружена; повторите позже или используйте /async_predict',
+            headers={'Retry-After': '1'},
+        ) from None
+    except TimeoutError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Модель не успела ответить; попробуйте /async_predict',
+        ) from None
+    except DatabaseUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='База данных временно недоступна',
+        ) from None
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -73,6 +97,22 @@ async def simple_predict(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f'Объявления с id={data.item_id} не существует',
         ) from None
+    except ModelOverloadedError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Модель перегружена; повторите позже или используйте /async_predict',
+            headers={'Retry-After': '1'},
+        ) from None
+    except TimeoutError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Модель не успела ответить; попробуйте /async_predict',
+        ) from None
+    except DatabaseUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='База данных временно недоступна',
+        ) from None
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -91,6 +131,11 @@ async def async_predict(
 ) -> AsyncPredictOutDto:
     try:
         moderation_result = await item_service.async_predict(data.item_id)
+        logger.info(
+            'Создана задача модерации task_id=%s для item_id=%s',
+            moderation_result.id,
+            data.item_id,
+        )
         return AsyncPredictOutDto(
             task_id=moderation_result.id,
             status=moderation_result.status,

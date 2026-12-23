@@ -14,10 +14,23 @@ from clients.postgres import get_pg_connection
 from clients.redis import redis_lifespan
 from errors import (
     ItemNotFoundError,
+    ModelError,
     ModerationResultNotFoundError,
     PermanentModerationError,
     TemporaryModerationError,
 )
+from observability.logging import (
+    configure_json_logging,
+    reset_trace_id,
+    set_trace_id,
+)
+from observability.metrics import (
+    MODERATION_DLQ_TOTAL,
+    MODERATION_MESSAGES_TOTAL,
+    MODERATION_RETRIES_TOTAL,
+    MODERATION_TASK_E2E_SECONDS,
+)
+from prometheus_client import start_http_server
 from repositories.moderation_results import ModerationResultRepository
 from services.moderation import ItemService
 
@@ -56,16 +69,27 @@ async def handle_event(
             )
             if inserted is None:
                 logger.info('Дубль event_id=%s, пропущен', event_id)
+                MODERATION_MESSAGES_TOTAL.labels(status='duplicate').inc()
                 return False
 
             is_violation = await item_service.simple_predict(item_id)
-            await moderation_result_repo.mark_completed(
+            updated = await moderation_result_repo.mark_completed(
                 connection, task_id, is_violation
             )
+            MODERATION_MESSAGES_TOTAL.labels(status='completed').inc()
+            if updated.processed_at is not None:
+                MODERATION_TASK_E2E_SECONDS.observe(
+                    (updated.processed_at - updated.created_at).total_seconds()
+                )
             return True
     except (ItemNotFoundError, ModerationResultNotFoundError) as error:
         raise PermanentModerationError(str(error)) from error
-    except (asyncpg.PostgresConnectionError, TimeoutError, OSError) as error:
+    except (
+        asyncpg.PostgresConnectionError,
+        ModelError,
+        TimeoutError,
+        OSError,
+    ) as error:
         raise TemporaryModerationError(str(error)) from error
 
 
@@ -90,6 +114,7 @@ async def handle_with_retry(
                 connection, event, item_service, moderation_result_repo
             )
         except TemporaryModerationError as error:
+            MODERATION_RETRIES_TOTAL.inc()
             delay = backoff_delay(attempt)
             logger.warning(
                 'Временная ошибка (попытка %s/%s): %s; повтор через %.2f с',
@@ -127,6 +152,7 @@ async def send_to_dlq(
         key=key,
         value=dlq_payload,
     )
+    MODERATION_DLQ_TOTAL.inc()
 
 
 async def _fail_task_safely(
@@ -139,8 +165,18 @@ async def _fail_task_safely(
         await moderation_result_repo.mark_failed(
             connection, task_id, f'{type(error).__name__}: {error}'
         )
+        MODERATION_MESSAGES_TOTAL.labels(status='failed').inc()
     except ModerationResultNotFoundError:
         logger.warning('Задача task_id=%s не найдена при переводе в failed', task_id)
+
+
+def _extract_trace_id(msg: ConsumerRecord) -> str | None:
+    if not msg.headers:
+        return None
+    for header_key, header_value in msg.headers:
+        if header_key == 'trace_id' and header_value is not None:
+            return header_value.decode('utf-8')
+    return None
 
 
 async def process_message(
@@ -150,39 +186,46 @@ async def process_message(
     item_service: ItemService,
     moderation_result_repo: ModerationResultRepository,
 ) -> None:
-    key = msg.key.decode('utf-8') if msg.key else None
-    logger.info(
-        'Получено сообщение: partition=%s offset=%s key=%s',
-        msg.partition,
-        msg.offset,
-        key,
-    )
-    task_id: int | None = None
-    failure: tuple[Exception, int] | None = None
+    trace_id = _extract_trace_id(msg)
+    token = set_trace_id(trace_id)
     try:
-        if msg.value is None:
-            raise PermanentModerationError('Empty message value')
-        event = parse_event(msg.value)
-        task_id = int(event['task_id'])
-        processed = await handle_with_retry(
-            connection, event, item_service, moderation_result_repo
+        key = msg.key.decode('utf-8') if msg.key else None
+        logger.info(
+            'Получено сообщение: partition=%s offset=%s key=%s',
+            msg.partition,
+            msg.offset,
+            key,
         )
-        logger.info('Обработано: %s (новое=%s)', event['event_id'], processed)
-    except (PermanentModerationError, KeyError, ValueError) as error:
-        logger.error('Постоянная ошибка обработки сообщения: %s', error)
-        failure = (error, 1)
-    except TemporaryModerationError as error:
-        logger.error('Исчерпаны ретраи (%s попыток): %s', MAX_ATTEMPTS, error)
-        failure = (error, MAX_ATTEMPTS)
-    except Exception as error:
-        logger.error('Не удалось обработать сообщение: %s', error)
-        failure = (error, 1)
+        task_id: int | None = None
+        failure: tuple[Exception, int] | None = None
+        try:
+            if msg.value is None:
+                raise PermanentModerationError('Empty message value')
+            event = parse_event(msg.value)
+            task_id = int(event['task_id'])
+            processed = await handle_with_retry(
+                connection, event, item_service, moderation_result_repo
+            )
+            logger.info('Обработано: %s (новое=%s)', event['event_id'], processed)
+        except (PermanentModerationError, KeyError, ValueError) as error:
+            logger.error('Постоянная ошибка обработки сообщения: %s', error)
+            failure = (error, 1)
+        except TemporaryModerationError as error:
+            logger.error('Исчерпаны ретраи (%s попыток): %s', MAX_ATTEMPTS, error)
+            failure = (error, MAX_ATTEMPTS)
+        except Exception as error:
+            logger.error('Не удалось обработать сообщение: %s', error)
+            failure = (error, 1)
 
-    if failure is not None:
-        error, attempts = failure
-        await send_to_dlq(dlq_producer, msg, error, attempts=attempts)
-        if task_id is not None:
-            await _fail_task_safely(connection, moderation_result_repo, task_id, error)
+        if failure is not None:
+            error, attempts = failure
+            await send_to_dlq(dlq_producer, msg, error, attempts=attempts)
+            if task_id is not None:
+                await _fail_task_safely(
+                    connection, moderation_result_repo, task_id, error
+                )
+    finally:
+        reset_trace_id(token)
 
 
 async def main() -> int:
@@ -196,6 +239,7 @@ async def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _request_shutdown)
 
+    start_http_server(8001)
     async with (
         get_pg_connection() as connection,
         redis_lifespan(),
@@ -230,5 +274,5 @@ async def main() -> int:
 
 
 if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(message)s')
+    configure_json_logging('worker')
     raise SystemExit(asyncio.run(main()))

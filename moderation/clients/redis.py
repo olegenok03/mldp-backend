@@ -14,7 +14,7 @@ _redis_client: Redis | None = None
 async def redis_lifespan() -> AsyncGenerator[None]:
     global _redis_client
 
-    redis_timeout = timedelta(seconds=1).total_seconds()
+    redis_timeout = timedelta(milliseconds=200).total_seconds()
     async with Redis(
         host=settings.REDIS_HOST,
         port=settings.REDIS_PORT,
